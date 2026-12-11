@@ -81,32 +81,94 @@ type FileWriter interface {
 	Write(b []byte) (int, error)
 }
 
-// fsOnly is a wrapper that hides all but the fs.FS methods,
-// to avoid an infinite recursion when implementing special
-// methods in terms of helpers that would use them.
-// (In general, implementing these methods using the package fs helpers
-// is redundant and unnecessary, but having the methods may make
-// MapFS exercise more code paths when used in tests.)
-type fsOnly struct{ fs.FS }
+// ReadFile, Stat, ReadDir and Glob work on the map directly rather than
+// through the io/fs helpers. That also lets them run under the yaegi Go
+// interpreter, which cannot pass MapFS's own types back through those helpers.
 
-// ReadFile reads the named file and returns its contents (fs.ReadFileFS).
+// ReadFile reads the named file and returns a copy of its contents (fs.ReadFileFS).
 func (fsys MapFS) ReadFile(name string) ([]byte, error) {
-	return fs.ReadFile(fsOnly{fsys}, name)
+	f, err := fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	file, ok := f.(*OpenMapFile)
+	if !ok {
+		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
+	}
+	return append([]byte(nil), file.f.Data...), nil
 }
 
 // Stat returns a FileInfo describing the named file or directory (fs.StatFS).
 func (fsys MapFS) Stat(name string) (fs.FileInfo, error) {
-	return fs.Stat(fsOnly{fsys}, name)
+	f, err := fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return f.Stat()
 }
 
 // ReadDir reads the named directory and returns its entries sorted by name (fs.ReadDirFS).
 func (fsys MapFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	return fs.ReadDir(fsOnly{fsys}, name)
+	f, err := fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	dir, ok := f.(*mapDir)
+	if !ok {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: errNotDir}
+	}
+	return dir.ReadDir(-1)
 }
 
-// Glob returns the names of all files matching pattern (fs.GlobFS).
+// Glob returns the names of all files and directories matching pattern,
+// with the same results as fs.Glob (fs.GlobFS).
 func (fsys MapFS) Glob(pattern string) ([]string, error) {
-	return fs.Glob(fsOnly{fsys}, pattern)
+	if _, err := path.Match(pattern, ""); err != nil {
+		return nil, err
+	}
+	if !strings.ContainsAny(pattern, `*?[\`) {
+		if _, err := fsys.Stat(pattern); err != nil {
+			return nil, nil
+		}
+		return []string{pattern}, nil
+	}
+	var matches []string
+	for _, name := range fsys.names() {
+		if ok, _ := path.Match(pattern, name); ok {
+			matches = append(matches, name)
+		}
+	}
+	// fs.Glob lists one directory level at a time, so sort the same way:
+	// element by element, not as whole strings.
+	sort.Slice(matches, func(i, j int) bool {
+		a, b := strings.Split(matches[i], "/"), strings.Split(matches[j], "/")
+		for k := 0; k < len(a) && k < len(b); k++ {
+			if a[k] != b[k] {
+				return a[k] < b[k]
+			}
+		}
+		return len(a) < len(b)
+	})
+	return matches, nil
+}
+
+// names returns every file and directory name in the file system, including
+// the synthesized parent directories, but not the root ".".
+func (fsys MapFS) names() []string {
+	seen := map[string]bool{}
+	for name := range fsys {
+		if name == "." || !fs.ValidPath(name) {
+			continue
+		}
+		for n := name; n != "." && !seen[n]; n = path.Dir(n) {
+			seen[n] = true
+		}
+	}
+	list := make([]string, 0, len(seen))
+	for name := range seen {
+		list = append(list, name)
+	}
+	return list
 }
 
 type noSub struct {
@@ -120,14 +182,14 @@ func (fsys MapFS) Sub(dir string) (fs.FS, error) {
 	return fs.Sub(noSub{fsys}, dir)
 }
 
-func (i *mapFileInfo) Name() string               { return i.name }
-func (i *mapFileInfo) Size() int64                { return int64(len(i.f.Data)) }
-func (i *mapFileInfo) Mode() fs.FileMode          { return i.f.Mode }
-func (i *mapFileInfo) Type() fs.FileMode          { return i.f.Mode.Type() }
-func (i *mapFileInfo) ModTime() time.Time         { return i.f.ModTime }
-func (i *mapFileInfo) IsDir() bool                { return i.f.Mode&fs.ModeDir != 0 }
-func (i *mapFileInfo) Sys() any                   { return i.f.Sys }
-func (i *mapFileInfo) Info() (fs.FileInfo, error) { return i, nil }
+func (i mapFileInfo) Name() string               { return i.name }
+func (i mapFileInfo) Size() int64                { return int64(len(i.f.Data)) }
+func (i mapFileInfo) Mode() fs.FileMode          { return i.f.Mode }
+func (i mapFileInfo) Type() fs.FileMode          { return i.f.Mode.Type() }
+func (i mapFileInfo) ModTime() time.Time         { return i.f.ModTime }
+func (i mapFileInfo) IsDir() bool                { return i.f.Mode&fs.ModeDir != 0 }
+func (i mapFileInfo) Sys() any                   { return i.f.Sys }
+func (i mapFileInfo) Info() (fs.FileInfo, error) { return i, nil }
 
 // Stat returns a FileInfo describing the file.
 func (f *OpenMapFile) Stat() (fs.FileInfo, error) { return &f.mapFileInfo, nil }
@@ -218,7 +280,7 @@ func (d *mapDir) ReadDir(count int) ([]fs.DirEntry, error) {
 	}
 	list := make([]fs.DirEntry, n)
 	for i := range list {
-		list[i] = &d.entry[d.offset+i]
+		list[i] = d.entry[d.offset+i] // a copy: yaegi gets pointers into slices wrong
 	}
 	d.offset += n
 	return list, nil
@@ -228,6 +290,9 @@ func (d *mapDir) ReadDir(count int) ([]fs.DirEntry, error) {
 
 // errNotEmpty is the error Remove returns for a directory that still has files in it.
 var errNotEmpty = errors.New("directory not empty")
+
+// errNotDir is the error ReadDir returns for a file.
+var errNotDir = errors.New("not a directory")
 
 // clean returns name in the form the map uses: without a leading "/".
 // It returns an error for a name that is empty, the root ("." or "/")
@@ -242,7 +307,7 @@ func clean(op, name string) (string, error) {
 
 // stat reports whether name exists, as a file or a directory, and returns its FileInfo if so.
 func (fsys MapFS) stat(name string) (fs.FileInfo, bool) {
-	info, err := fs.Stat(fsOnly{fsys}, name)
+	info, err := fsys.Stat(name)
 	return info, err == nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"path"
 	"sort"
 	"strings"
 	"testing"
@@ -32,6 +33,64 @@ func TestConformance(t *testing.T) {
 	fsys.Mkdir("empty", 0o755)
 	if err := fstest.TestFS(fsys, "hello.txt", "dir/a.txt", "dir/sub/b.txt", "empty"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// openOnly hides every MapFS method except Open, so the io/fs helpers
+// use their own general code instead of calling MapFS's methods.
+type openOnly struct{ m MapFS }
+
+func (o openOnly) Open(name string) (fs.File, error) { return o.m.Open(name) }
+
+// TestSameAsFSHelpers checks that ReadFile, Stat, ReadDir and Glob give
+// the same results as the io/fs helpers do on the plain file system.
+func TestSameAsFSHelpers(t *testing.T) {
+	fsys := MapFS{}
+	for _, name := range []string{"a.txt", "a-b/x.txt", "a/x.txt", "a/y.go", "a/sub/z.txt", "b/c/d.txt"} {
+		fsys.WriteFile(name, []byte(name), 0o644)
+	}
+	fsys.Mkdir("empty", 0o755)
+	plain := openOnly{fsys}
+
+	for _, pattern := range []string{"*", "*/*", "*/*.txt", "a/*", "a/s*/*", "*/*/*", "?.txt", "[ab]*", `a\-b`, "a/x.txt", "missing", "missing/*", "."} {
+		got, err := fsys.Glob(pattern)
+		want, wantErr := fs.Glob(plain, pattern)
+		if strings.Join(got, ",") != strings.Join(want, ",") || (err == nil) != (wantErr == nil) {
+			t.Errorf("Glob(%q) = %q, %v; fs.Glob = %q, %v", pattern, got, err, want, wantErr)
+		}
+	}
+	if _, err := fsys.Glob("[a"); err != path.ErrBadPattern {
+		t.Errorf("Glob of a bad pattern = %v, want path.ErrBadPattern", err)
+	}
+
+	for _, name := range []string{".", "a", "a/sub", "empty", "a.txt", "a/x.txt", "missing"} {
+		got, err := fsys.Stat(name)
+		want, wantErr := fs.Stat(plain, name)
+		if (err == nil) != (wantErr == nil) || (err == nil && (got.Name() != want.Name() || got.IsDir() != want.IsDir() || got.Size() != want.Size())) {
+			t.Errorf("Stat(%q) differs from fs.Stat: %v, %v", name, err, wantErr)
+		}
+		gotData, err := fsys.ReadFile(name)
+		wantData, wantErr := fs.ReadFile(plain, name)
+		if string(gotData) != string(wantData) || (err == nil) != (wantErr == nil) {
+			t.Errorf("ReadFile(%q) = %q, %v; fs.ReadFile = %q, %v", name, gotData, err, wantData, wantErr)
+		}
+		gotDir, err := fsys.ReadDir(name)
+		wantDir, wantErr := fs.ReadDir(plain, name)
+		if len(gotDir) != len(wantDir) || (err == nil) != (wantErr == nil) {
+			t.Errorf("ReadDir(%q) = %d entries, %v; fs.ReadDir = %d, %v", name, len(gotDir), err, len(wantDir), wantErr)
+		}
+		for i := range gotDir {
+			if i < len(wantDir) && (gotDir[i].Name() != wantDir[i].Name() || gotDir[i].IsDir() != wantDir[i].IsDir()) {
+				t.Errorf("ReadDir(%q)[%d] = %s, want %s", name, i, gotDir[i].Name(), wantDir[i].Name())
+			}
+		}
+	}
+
+	// ReadFile returns a copy: changing it does not change the file.
+	data, _ := fsys.ReadFile("a.txt")
+	data[0] = 'X'
+	if again, _ := fsys.ReadFile("a.txt"); string(again) != "a.txt" {
+		t.Errorf("ReadFile's result shares the file's data: %q", again)
 	}
 }
 
