@@ -1,6 +1,7 @@
 package easyfs
 
 import (
+	"io"
 	"testing"
 )
 
@@ -44,5 +45,33 @@ func TestCreate(t *testing.T) {
 	// Check that the file was added successfully
 	if _, err := FS.Open("hello.txt"); err != nil {
 		t.Errorf("Error opening file: %v", err)
+	}
+}
+
+func TestWriteAtOffset(t *testing.T) {
+	FS := MapFS{}
+	f, err := FS.Create("log.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := f.(*OpenMapFile)
+
+	// Writes in a row add to the file instead of overwriting it.
+	for _, s := range []string{"one ", "two ", "three"} {
+		if n, err := w.Write([]byte(s)); err != nil || n != len(s) {
+			t.Fatalf("Write(%q) = %d, %v", s, n, err)
+		}
+	}
+	if data, _ := FS.ReadFile("log.txt"); string(data) != "one two three" {
+		t.Errorf("after three writes: %q", data)
+	}
+
+	// After a Seek, Write overwrites from there and grows the file if needed.
+	w.Seek(4, io.SeekStart)
+	w.Write([]byte("TWO"))
+	w.Seek(0, io.SeekEnd)
+	w.Write([]byte("!"))
+	if data, _ := FS.ReadFile("log.txt"); string(data) != "one TWO three!" {
+		t.Errorf("after Seek and Write: %q", data)
 	}
 }

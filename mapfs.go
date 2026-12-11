@@ -1,6 +1,9 @@
 // Copyright 2020 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
+// license that can be found in the LICENSE-GO file.
+//
+// This file started as Go's testing/fstest/mapfs.go. easyfs's changes,
+// which add writing, are under the Apache License 2.0 (see LICENSE).
 
 package easyfs
 
@@ -8,7 +11,6 @@ import (
 	"io"
 	"io/fs"
 	"path"
-	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -91,16 +93,10 @@ type FileWriter interface {
 type fsOnly struct{ fs.FS }
 
 func (fsys MapFS) ReadFile(name string) ([]byte, error) {
-	//println("mapfs.go: MapFS.ReadFile", name, "--------------------------------------------------------------")
 	return fs.ReadFile(fsOnly{fsys}, name)
 }
 
 func (fsys MapFS) Stat(name string) (fs.FileInfo, error) {
-	//println("mapfs.go: MapFS.Stat", name, "--------------------------------------------------------------")
-	//t := reflect.TypeOf(fsys) // get the type of the object
-	//println("mapfs.go: MapFS.Stat Open:  type=", t.String())
-	//println("----------------------------------")
-
 	return fs.Stat(fsOnly{fsys}, name)
 }
 
@@ -136,8 +132,6 @@ func (f *OpenMapFile) Stat() (fs.FileInfo, error) { return &f.mapFileInfo, nil }
 func (f *OpenMapFile) Close() error { return nil }
 
 func (f *OpenMapFile) Read(b []byte) (int, error) {
-	//println("mapfs.go: OpenMapFile.Read", f.Name(), len(f.f.Data), "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")
-	//println("f.f.Data len=", len(f.f.Data))
 	if f.offset >= int64(len(f.f.Data)) {
 		return 0, io.EOF
 	}
@@ -150,39 +144,18 @@ func (f *OpenMapFile) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-//type TFile struct {
-//	file fs.File
-//}
-
-//func (f TFile) Close() error {
-//	return f.file.Close()
-//}
-
-// func (f *MapFile) Write(b []byte) (int, error) {
-// func (f *OpenMapFile) Write(b []byte) (int, error) {
+// Write writes b at the current offset, growing the file as needed,
+// and moves the offset past what it wrote.
 func (f *OpenMapFile) Write(b []byte) (int, error) {
-	println("mapfs.go: OpenMapFile.Write", f.Name(), len(f.f.Data), "--------------------------------------------------------------")
-
-	//of :=f(*OpenMapFile)
-	//f.file.
-	//if file, ok := f.file.(*OpenMapFile); ok {
-	n := copy(f.f.Data, b)
-	if n < len(b) {
-		f.f.Data = append(f.f.Data, b[n:]...)
+	if f.offset < 0 {
+		return 0, &fs.PathError{Op: "write", Path: f.path, Err: fs.ErrInvalid}
 	}
-	//}
-	return len(b), nil
-	/*
-			if f.offset >= int64(len(f.f.Data)) {
-				return 0, io.EOF //fs.ErrPerm
-			}
-			if f.offset < 0 {
-				return 0, &fs.PathError{Op: "write", Path: f.path, Err: fs.ErrInvalid}
-			}
-			n := copy(f.f.Data[f.offset:], b)
-			f.offset += int64(n)
-		return n, nil
-	*/
+	if end := f.offset + int64(len(b)); end > int64(len(f.f.Data)) {
+		f.f.Data = append(f.f.Data, make([]byte, end-int64(len(f.f.Data)))...)
+	}
+	n := copy(f.f.Data[f.offset:], b)
+	f.offset += int64(n)
+	return n, nil
 }
 func (f *OpenMapFile) MapFile() *MapFile {
 	return f.mapFileInfo.f
@@ -220,13 +193,10 @@ func (f *OpenMapFile) ReadAt(b []byte, offset int64) (int, error) {
 func (d *mapDir) Stat() (fs.FileInfo, error) { return &d.mapFileInfo, nil }
 func (d *mapDir) Close() error               { return nil }
 func (d *mapDir) Read(b []byte) (int, error) {
-	//println("mapfs.go: mapDir.Read", d.Name(), len(d.f.Data), "##########################################################")
-	//println("d.f.Data len=", len(d.f.Data))
 	return 0, &fs.PathError{Op: "read", Path: d.path, Err: fs.ErrInvalid}
 }
 
 func (d *mapDir) ReadDir(count int) ([]fs.DirEntry, error) {
-	//println("mapfs.go: mapDir.ReadDir", d.Name(), len(d.f.Data), "--------------------------------------------------------------")
 	n := len(d.entry) - d.offset
 	if n == 0 && count > 0 {
 		return nil, io.EOF
@@ -242,11 +212,9 @@ func (d *mapDir) ReadDir(count int) ([]fs.DirEntry, error) {
 	return list, nil
 }
 
-///////////////////////////////////////////////////////////////
-// new MapFS functions here
-///////////////////////////////////////////////////////////////
+// The functions below add writing to MapFS.
 
-// perm is unused, but you need to pass in something, like 0777
+// Mkdir creates a directory. perm is not used; directories get fs.ModeDir.
 func (fsys MapFS) Mkdir(name string, perm fs.FileMode) error {
 	fsys[name] = &MapFile{
 		Mode: fs.ModeDir,
@@ -290,13 +258,8 @@ func (fsys MapFS) Copy(dst, src string) error {
 	return nil
 }
 
-/////////////////////////////////////////////////////////////////////////////////
-
-// WriteFile writes data to a file named by filename. perm is not used but cn be set to
+// WriteFile writes data to the named file, replacing it if it exists, with mode perm.
 func (fsys MapFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
-	//println("mapfs.go: MapFS.WriteFile", name, len(data), "--------------------------------------------------------------")
-
-	//perm is not implimented
 	if name[0] == '/' {
 		name = name[1:] // FS filesystem in go cannot start with /
 	}
@@ -310,45 +273,27 @@ func (fsys MapFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
 
 // Create a new file with the specified name and permission bits (before umask).
 // If there is an error, it will be of type *PathError.
-// func (fsys MapFS) Create(name string) (OpenMapFile, error) {
 func (fsys MapFS) Create(name string) (fs.File, error) {
-	println("mapfs.go: MapFS.Create", name, "--------------------------------------------------------------")
-
 	if name[0] == '/' {
 		name = name[1:] // FS filesystem cannot start with /
 	}
-	//mfi := mapFileInfo{
-	//	name: name,
-	//	f:    fsys[name],
-	//}
 	fsys[name] = &MapFile{
 		Data:    []byte{},
-		Mode:    0666, //perm is not implimented
+		Mode:    0666,
 		ModTime: time.Now(),
 	}
 	// Ordinary file
 	return &OpenMapFile{name, mapFileInfo{path.Base(name), fsys[name]}, 0}, nil
-	//return &OpenMapFile{path: name, mapFileInfo: mfi}, nil
 }
 
 // Open opens the named file.
 func (fsys MapFS) Open(name string) (fs.File, error) {
-	//println("mapfs.go: MapFS.Open", name, "[------------------------------------------------------------]")
-
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
 	file, _ := fsys[name]
-	//if ok {
-	//	println("Open:  file found")
-	//} else {
-	//	println("Open:  file NOT found")
-	//}
 	if file != nil && file.Mode&fs.ModeDir == 0 {
 		// Ordinary file
-		t := reflect.TypeOf(file) // get the type of the object
-		println("Open:  type=", t.String())
-		println("#----------------------------------#")
 		return &OpenMapFile{name, mapFileInfo{path.Base(name), file}, 0}, nil
 	}
 
@@ -360,7 +305,6 @@ func (fsys MapFS) Open(name string) (fs.File, error) {
 	var elem string
 	var need = make(map[string]bool)
 	if name == "." {
-		//println("Open:  name == . (dot)")
 		elem = "."
 		for fname, f := range fsys {
 			i := strings.Index(fname, "/")
@@ -373,14 +317,9 @@ func (fsys MapFS) Open(name string) (fs.File, error) {
 			}
 		}
 	} else {
-		//println("Open:  name != . (dot)")
 		elem = name[strings.LastIndex(name, "/")+1:]
 		prefix := name + "/"
 		for fname, f := range fsys {
-			// print if the file name starts with the prefix
-			//if strings.HasPrefix(fname, prefix) {
-			//	println("Open:  fname=", fname, "  prefix=", prefix)
-			//}
 			if strings.HasPrefix(fname, prefix) {
 				felem := fname[len(prefix):]
 				i := strings.Index(felem, "/")
@@ -391,39 +330,27 @@ func (fsys MapFS) Open(name string) (fs.File, error) {
 				}
 			}
 		}
-		//println("Open:  elem=", elem, "  len(list)=", len(list), "  len(need)=", len(need))
 		// If the directory name is not in the map,
 		// and there are no children of the name in the map,
 		// then the directory is treated as not existing.
 		if file == nil && list == nil && len(need) == 0 {
-			//println("DIRECTORY NOT FOUND (1)", name)
 			return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
-		} else {
-			//println("DIRECTORY FOUND (1)", name)
 		}
 	}
 	for _, fi := range list {
-		//println("Open:  list:  fi.name=", fi.name, "  fi.f=", fi.f)
 		delete(need, fi.name)
 	}
 	for name := range need {
-		//println("Open:  need:  name=", name)
 		list = append(list, mapFileInfo{name, &MapFile{Mode: fs.ModeDir}})
 	}
 	sort.Slice(list, func(i, j int) bool {
-		//println("Open:  sort:  i=", i, "  j=", j, "  list[i].name=", list[i].name, "  list[j].name=", list[j].name)
 		return list[i].name < list[j].name
 	})
-	//println("Open:  len(list)=", len(list))
 	if file == nil {
-		//println("file==nil")
 		file = &MapFile{Mode: fs.ModeDir}
 	}
-	//println("TRUTH Open:  name", name)
 	ff := &mapDir{name, mapFileInfo{elem, file}, list, 0}
 	ff.name = name             //must set this or else it will be filename only without the path
 	ff.mapFileInfo.name = name //same here
-	//println("TRUTH Open:  ff.name", ff.name)
-	//, "ff.mapFileInfo.name=", ff.mapFileInfo.name)
 	return ff, nil
 }

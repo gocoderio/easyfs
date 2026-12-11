@@ -1,21 +1,22 @@
+// Writes a file to an in-memory file system and reads it back.
 package main
 
 import (
 	"fmt"
+	"io/fs"
 
 	"github.com/gocoderio/easyfs"
 )
 
 func main() {
-	fs := easyfs.FS
-	err := fs.AddFile("hello.txt", "Hello, world!")
-	if err != nil {
-		panic("Error adding file to filesystem: " + err.Error())
+	fsys := easyfs.MapFS{}
+	if err := fsys.WriteFile("hello.txt", []byte("Hello, world!"), 0o644); err != nil {
+		panic(err)
 	}
 
-	data, err := fs.ReadFile("hello.txt")
+	data, err := fs.ReadFile(fsys, "hello.txt")
 	if err != nil {
-		panic("Error reading file: " + err.Error())
+		panic(err)
 	}
-	fmt.Printf("data==%v\n", string(data))
+	fmt.Println(string(data))
 }
