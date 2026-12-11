@@ -1,6 +1,6 @@
 # easyfs
 
-An in-memory, read/write file system for Go, with a version for Go programs running in the browser.
+A file system for Go programs running in the browser, plus a writable in-memory `fs.FS` for Go.
 
 - **`js/easyfs.js`** gives Go programs compiled to WebAssembly (`GOOS=js GOARCH=wasm`) a working file system in the browser. `os.WriteFile`, `os.ReadDir`, `filepath.WalkDir` and the rest of the `os` package just work, with an unmodified Go.
 - **The Go package** `github.com/gocoderio/easyfs` is a writable in-memory `fs.FS`, for any Go program.
@@ -83,6 +83,8 @@ data, _ := fs.ReadFile(fsys, "notes/today.txt")
 ```
 
 `MapFS` started as Go's read-only [`testing/fstest.MapFS`](https://pkg.go.dev/testing/fstest#MapFS) and adds `WriteFile`, `Create`, `Mkdir`, `Remove`, `Rename` and `Copy`. Because it is an `fs.FS`, it works with `fs.ReadFile`, `fs.WalkDir`, `fs.Glob` and `http.FS`.
+
+It is designed for small in-memory file systems. Reading a directory scans every file, so it can slow down with many files. Use it from one goroutine at a time (in the browser, Go runs on one thread so there is no problem).
 
 ## Testing
 

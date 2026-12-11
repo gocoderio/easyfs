@@ -8,6 +8,7 @@
 package easyfs
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"path"
@@ -18,16 +19,13 @@ import (
 
 // Do not import fmt in this package, this is meant to be a low-level package.
 
-// To use: first create an empty in-memory file system
-// fs := easyfs.MapFS{}
-// Then add files to it:
-// fs["foo/test.txt"] = &easyfs.MapFile{Data: []byte("hello")}
-// or
-// fs.WriteFile("foo/test.txt", []byte("hello"), 0777) //preferred
-
-// A MapFS is a simple in-memory file system for use in tests,
+// A MapFS is a simple in-memory file system,
 // represented as a map from path names (arguments to Open)
 // to information about the files or directories they represent.
+//
+// Names use the forms fs.ValidPath accepts, such as "dir/file.txt".
+// The methods that change the file system also accept a leading "/",
+// which they drop.
 //
 // The map need not include parent directories for files contained
 // in the map; those will be synthesized if needed.
@@ -52,7 +50,7 @@ type mapDir struct {
 	offset int
 }
 
-// An OpenMapFile is a regular (non-directory) fs.File open for reading (and now writing).
+// An OpenMapFile is a regular (non-directory) fs.File, open for reading and writing.
 type OpenMapFile struct {
 	path string
 	mapFileInfo
@@ -76,13 +74,12 @@ type MapFile struct {
 var _ fs.FS = MapFS(nil)
 var _ fs.File = (*OpenMapFile)(nil)
 
-// adds write method to fs.File
+// A FileWriter is an fs.File that can also be written to, such as the
+// *OpenMapFile that Create returns.
 type FileWriter interface {
 	fs.File
 	Write(b []byte) (int, error)
 }
-
-// adds a Write method to fs.FS
 
 // fsOnly is a wrapper that hides all but the fs.FS methods,
 // to avoid an infinite recursion when implementing special
@@ -92,18 +89,22 @@ type FileWriter interface {
 // MapFS exercise more code paths when used in tests.)
 type fsOnly struct{ fs.FS }
 
+// ReadFile reads the named file and returns its contents (fs.ReadFileFS).
 func (fsys MapFS) ReadFile(name string) ([]byte, error) {
 	return fs.ReadFile(fsOnly{fsys}, name)
 }
 
+// Stat returns a FileInfo describing the named file or directory (fs.StatFS).
 func (fsys MapFS) Stat(name string) (fs.FileInfo, error) {
 	return fs.Stat(fsOnly{fsys}, name)
 }
 
+// ReadDir reads the named directory and returns its entries sorted by name (fs.ReadDirFS).
 func (fsys MapFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	return fs.ReadDir(fsOnly{fsys}, name)
 }
 
+// Glob returns the names of all files matching pattern (fs.GlobFS).
 func (fsys MapFS) Glob(pattern string) ([]string, error) {
 	return fs.Glob(fsOnly{fsys}, pattern)
 }
@@ -114,6 +115,7 @@ type noSub struct {
 
 func (noSub) Sub() {} // not the fs.SubFS signature
 
+// Sub returns an fs.FS for the subtree rooted at dir (fs.SubFS).
 func (fsys MapFS) Sub(dir string) (fs.FS, error) {
 	return fs.Sub(noSub{fsys}, dir)
 }
@@ -127,10 +129,13 @@ func (i *mapFileInfo) IsDir() bool                { return i.f.Mode&fs.ModeDir !
 func (i *mapFileInfo) Sys() any                   { return i.f.Sys }
 func (i *mapFileInfo) Info() (fs.FileInfo, error) { return i, nil }
 
+// Stat returns a FileInfo describing the file.
 func (f *OpenMapFile) Stat() (fs.FileInfo, error) { return &f.mapFileInfo, nil }
 
+// Close does nothing: changes are made in the MapFS as they happen.
 func (f *OpenMapFile) Close() error { return nil }
 
+// Read reads from the current offset and moves the offset past what it read.
 func (f *OpenMapFile) Read(b []byte) (int, error) {
 	if f.offset >= int64(len(f.f.Data)) {
 		return 0, io.EOF
@@ -157,12 +162,18 @@ func (f *OpenMapFile) Write(b []byte) (int, error) {
 	f.offset += int64(n)
 	return n, nil
 }
+
+// MapFile returns the MapFile that holds the file's contents.
 func (f *OpenMapFile) MapFile() *MapFile {
 	return f.mapFileInfo.f
 }
+
+// Name returns the file's base name, such as "file.txt" for "dir/file.txt".
 func (f *OpenMapFile) Name() string {
 	return f.mapFileInfo.name
 }
+
+// Seek sets the offset for the next Read or Write (io.Seeker).
 func (f *OpenMapFile) Seek(offset int64, whence int) (int64, error) {
 	switch whence {
 	case 0:
@@ -179,6 +190,7 @@ func (f *OpenMapFile) Seek(offset int64, whence int) (int64, error) {
 	return offset, nil
 }
 
+// ReadAt reads from offset without changing the current offset (io.ReaderAt).
 func (f *OpenMapFile) ReadAt(b []byte, offset int64) (int, error) {
 	if offset < 0 || offset > int64(len(f.f.Data)) {
 		return 0, &fs.PathError{Op: "read", Path: f.path, Err: fs.ErrInvalid}
@@ -212,56 +224,145 @@ func (d *mapDir) ReadDir(count int) ([]fs.DirEntry, error) {
 	return list, nil
 }
 
-// The functions below add writing to MapFS.
+// The functions below add writing to MapFS. Their errors are *fs.PathError values.
 
-// Mkdir creates a directory. perm is not used; directories get fs.ModeDir.
-func (fsys MapFS) Mkdir(name string, perm fs.FileMode) error {
-	fsys[name] = &MapFile{
-		Mode: fs.ModeDir,
+// errNotEmpty is the error Remove returns for a directory that still has files in it.
+var errNotEmpty = errors.New("directory not empty")
+
+// clean returns name in the form the map uses: without a leading "/".
+// It returns an error for a name that is empty, the root ("." or "/")
+// or not valid by fs.ValidPath (such as "a//b" or "../a").
+func clean(op, name string) (string, error) {
+	name = strings.TrimPrefix(name, "/")
+	if name == "" || name == "." || !fs.ValidPath(name) {
+		return "", &fs.PathError{Op: op, Path: name, Err: fs.ErrInvalid}
 	}
+	return name, nil
+}
+
+// stat reports whether name exists, as a file or a directory, and returns its FileInfo if so.
+func (fsys MapFS) stat(name string) (fs.FileInfo, bool) {
+	info, err := fs.Stat(fsOnly{fsys}, name)
+	return info, err == nil
+}
+
+// Mkdir creates a directory, like os.Mkdir. It fails if name already exists.
+// perm is not used: directories get fs.ModeDir. Parent directories need not exist.
+func (fsys MapFS) Mkdir(name string, perm fs.FileMode) error {
+	name, err := clean("mkdir", name)
+	if err != nil {
+		return err
+	}
+	if _, ok := fsys.stat(name); ok {
+		return &fs.PathError{Op: "mkdir", Path: name, Err: fs.ErrExist}
+	}
+	fsys[name] = &MapFile{Mode: fs.ModeDir, ModTime: time.Now()}
 	return nil
 }
 
-// Remove removes the named file or (empty) directory.
-// If there is an error, it will be of type *PathError.
+// Remove removes the named file or empty directory, like os.Remove.
 func (fsys MapFS) Remove(name string) error {
-	if name[0] == '/' {
-		name = name[1:] // FS filesystem in go cannot start with /
+	name, err := clean("remove", name)
+	if err != nil {
+		return err
+	}
+	info, ok := fsys.stat(name)
+	if !ok {
+		return &fs.PathError{Op: "remove", Path: name, Err: fs.ErrNotExist}
+	}
+	if info.IsDir() {
+		if entries, _ := fsys.ReadDir(name); len(entries) > 0 {
+			return &fs.PathError{Op: "remove", Path: name, Err: errNotEmpty}
+		}
 	}
 	delete(fsys, name)
 	return nil
 }
 
-// Rename renames (moves) oldpath to newpath.
-// If newpath already exists and is not a directory, Rename replaces it.
-// OS-specific restrictions may apply when oldpath and newpath are in different directories.
-// If there is an error, it will be of type *LinkError.
+// Rename renames (moves) oldname to newname, like os.Rename.
+// If newname is an existing file, Rename replaces it.
+// Renaming a directory moves everything in it; newname must not exist,
+// and must not be inside oldname.
 func (fsys MapFS) Rename(oldname, newname string) error {
-	if oldname[0] == '/' {
-		oldname = oldname[1:] // FS filesystem in go cannot start with /
+	oldname, err := clean("rename", oldname)
+	if err != nil {
+		return err
 	}
-	if newname[0] == '/' {
-		newname = newname[1:] // FS filesystem in go cannot start with /
+	newname, err = clean("rename", newname)
+	if err != nil {
+		return err
 	}
-	fsys[newname] = fsys[oldname]
-	delete(fsys, oldname)
+	info, ok := fsys.stat(oldname)
+	if !ok {
+		return &fs.PathError{Op: "rename", Path: oldname, Err: fs.ErrNotExist}
+	}
+	if oldname == newname {
+		return nil
+	}
+	newInfo, newExists := fsys.stat(newname)
+
+	if !info.IsDir() {
+		if newExists && newInfo.IsDir() {
+			return &fs.PathError{Op: "rename", Path: newname, Err: fs.ErrExist}
+		}
+		fsys[newname] = fsys[oldname]
+		delete(fsys, oldname)
+		return nil
+	}
+
+	// A directory: move it and every name under it.
+	if newExists {
+		return &fs.PathError{Op: "rename", Path: newname, Err: fs.ErrExist}
+	}
+	if strings.HasPrefix(newname, oldname+"/") {
+		return &fs.PathError{Op: "rename", Path: newname, Err: fs.ErrInvalid}
+	}
+	var moving []string
+	for name := range fsys {
+		if name == oldname || strings.HasPrefix(name, oldname+"/") {
+			moving = append(moving, name)
+		}
+	}
+	for _, name := range moving {
+		fsys[newname+name[len(oldname):]] = fsys[name]
+		delete(fsys, name)
+	}
 	return nil
 }
 
-// Copy copies the file in src to dst.
+// Copy copies the file src to dst, replacing dst if it is a file.
+// The copy is independent: changing one does not change the other.
 func (fsys MapFS) Copy(dst, src string) error {
+	src, err := clean("copy", src)
+	if err != nil {
+		return err
+	}
+	dst, err = clean("copy", dst)
+	if err != nil {
+		return err
+	}
 	srcFile := fsys[src]
-	if srcFile == nil {
+	if srcFile == nil || srcFile.Mode.IsDir() {
 		return &fs.PathError{Op: "copy", Path: src, Err: fs.ErrNotExist}
 	}
-	fsys[dst] = srcFile
+	if info, ok := fsys.stat(dst); ok && info.IsDir() {
+		return &fs.PathError{Op: "copy", Path: dst, Err: fs.ErrExist}
+	}
+	copied := *srcFile
+	copied.Data = append([]byte(nil), srcFile.Data...)
+	fsys[dst] = &copied
 	return nil
 }
 
 // WriteFile writes data to the named file, replacing it if it exists, with mode perm.
+// Parent directories need not exist.
 func (fsys MapFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
-	if name[0] == '/' {
-		name = name[1:] // FS filesystem in go cannot start with /
+	name, err := clean("write", name)
+	if err != nil {
+		return err
+	}
+	if info, ok := fsys.stat(name); ok && info.IsDir() {
+		return &fs.PathError{Op: "write", Path: name, Err: fs.ErrExist}
 	}
 	fsys[name] = &MapFile{
 		Data:    data,
@@ -271,18 +372,22 @@ func (fsys MapFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
 	return nil
 }
 
-// Create a new file with the specified name and permission bits (before umask).
-// If there is an error, it will be of type *PathError.
+// Create creates the named file, or empties it if it exists, and opens it
+// for reading and writing, like os.Create. The file gets mode 0666.
+// The returned file is an *OpenMapFile, which is also a FileWriter.
 func (fsys MapFS) Create(name string) (fs.File, error) {
-	if name[0] == '/' {
-		name = name[1:] // FS filesystem cannot start with /
+	name, err := clean("create", name)
+	if err != nil {
+		return nil, err
+	}
+	if info, ok := fsys.stat(name); ok && info.IsDir() {
+		return nil, &fs.PathError{Op: "create", Path: name, Err: fs.ErrExist}
 	}
 	fsys[name] = &MapFile{
 		Data:    []byte{},
 		Mode:    0666,
 		ModTime: time.Now(),
 	}
-	// Ordinary file
 	return &OpenMapFile{name, mapFileInfo{path.Base(name), fsys[name]}, 0}, nil
 }
 
@@ -349,8 +454,5 @@ func (fsys MapFS) Open(name string) (fs.File, error) {
 	if file == nil {
 		file = &MapFile{Mode: fs.ModeDir}
 	}
-	ff := &mapDir{name, mapFileInfo{elem, file}, list, 0}
-	ff.name = name             //must set this or else it will be filename only without the path
-	ff.mapFileInfo.name = name //same here
-	return ff, nil
+	return &mapDir{name, mapFileInfo{elem, file}, list, 0}, nil
 }
