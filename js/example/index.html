@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>easyfs.js example</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; }
+  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; }
+</style>
+</head>
+<body>
+<h1>easyfs.js example</h1>
+<p>A Go program reads, writes and lists files in the browser. The page gave it <code>/home/poem.txt</code>, then reads back a file it wrote.</p>
+<h2>Program output</h2>
+<pre id="output">Loading...</pre>
+<h2>The page reads <code>/home/words/b.txt</code></h2>
+<pre id="words"></pre>
+<script src="../easyfs.js"></script>
+<script src="wasm_exec.js"></script>
+<script>
+  const output = document.getElementById("output");
+  output.textContent = "";
+  easyfs.onOutput = (text) => { output.textContent += text; };
+  easyfs.writeFile("/home/poem.txt", "Bright stars burn.\nBlue water bends.\nBirds bring morning.\n");
+
+  const go = new Go();
+  WebAssembly.instantiateStreaming(fetch("main.wasm"), go.importObject)
+    .then(({ instance }) => go.run(instance))
+    .then(() => { document.getElementById("words").textContent = easyfs.readTextFile("/home/words/b.txt"); })
+    .catch((err) => { output.textContent += "\n" + err; });
+</script>
+</body>
+</html>
