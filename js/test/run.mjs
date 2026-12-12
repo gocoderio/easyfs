@@ -58,6 +58,7 @@ for (const [order, scripts] of [["easyfs.js before wasm_exec.js", [easyfsSource,
 		const out = await runGo(page);
 		const fails = out.split("\n").filter(l => l.startsWith("FAIL"));
 		assert.deepEqual(fails, [], fails.join("; "));
+		assert.match(out, /^ok +read a file the page preloaded$/m);
 		assert.match(out, /^\d+ passed, 0 failed$/m, "no summary line:\n" + out);
 		assert.match(out, /unicode: héllo, 世界 ✓/, "multi-byte output was garbled");
 		assert.match(page.easyfs.readTextFile("/home/out/result.txt"), /failed=0/);

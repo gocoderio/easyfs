@@ -30,12 +30,26 @@ func check(name string, ok bool, detail ...any) {
 	fmt.Println("FAIL", name, fmt.Sprint(detail...))
 }
 
+// skip reports a check that does not apply where the program is running.
+func skip(name, why string) {
+	fmt.Println("skip", name, "("+why+")")
+}
+
 func main() {
 	fmt.Println("Go", runtime.Version(), runtime.GOOS+"/"+runtime.GOARCH)
 
 	// A file the page put there before Go started (how lessons would be loaded).
+	// run.mjs does that. Run anywhere else, for example in GoCoder, no page did.
 	b, err := os.ReadFile("/home/src/hello/main.go")
-	check("read a file the page preloaded", err == nil && strings.Contains(string(b), "package main"), err)
+	if errors.Is(err, fs.ErrNotExist) {
+		skip("read a file the page preloaded", "nothing preloaded /home/src/hello/main.go")
+	} else {
+		check("read a file the page preloaded", err == nil && strings.Contains(string(b), "package main"), err)
+	}
+
+	// Start without what an earlier run in the same page left behind.
+	os.RemoveAll("/home/work")
+	os.RemoveAll("/home/out")
 
 	check("MkdirAll", os.MkdirAll("/home/work/a/b", 0o755) == nil)
 	check("WriteFile", os.WriteFile("/home/work/a/b/x.txt", []byte("hello\nworld\n"), 0o644) == nil)
@@ -119,8 +133,13 @@ func main() {
 	})
 	check("WalkDir", err == nil && len(walked) == 6, err, walked)
 
-	matches, err := fs.Glob(os.DirFS("/home"), "src/*/*.go")
+	// In a folder of its own, so it does not matter what else is in the file system.
+	os.MkdirAll("/home/globtest/src/hello", 0o755)
+	os.WriteFile("/home/globtest/src/hello/main.go", []byte("package main\n"), 0o644)
+	os.WriteFile("/home/globtest/src/hello/notes.txt", []byte("notes\n"), 0o644)
+	matches, err := fs.Glob(os.DirFS("/home/globtest"), "src/*/*.go")
 	check("os.DirFS and fs.Glob", err == nil && len(matches) == 1 && matches[0] == "src/hello/main.go", err, matches)
+	os.RemoveAll("/home/globtest")
 
 	err = os.Rename("a", "moved")
 	_, err2 := os.Stat("moved/b/x.txt")
